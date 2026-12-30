@@ -1,0 +1,6 @@
+.env
+bot_state.json
+bot_vst.log
+__pycache__/
+*.pyc
+.venv/

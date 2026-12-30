@@ -1,0 +1,261 @@
+import json
+import logging
+import os
+import tempfile
+import time
+from typing import Any, Dict, List, Tuple
+import numpy as np
+
+from bingx_client import BingXClient, BingXError, floor_to_step, round_price
+from config import BotConfig
+from strategy import calculate_margin_order_size, compute_zscore_signal
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-7s | %(message)s",
+)
+log = logging.getLogger("bingx-bot")
+
+
+def parse_contract_specs(contracts: List[Dict[str, Any]], symbol: str) -> Tuple[int, float, int]:
+    for c in contracts:
+        if c.get("symbol") == symbol:
+            price_prec = int(c.get("pricePrecision", 2))
+            qty_prec = int(c.get("quantityPrecision", 4))
+            qty_step = 10 ** (-qty_prec)
+            max_lev = int(c.get("maxLeverage", 50))
+            return price_prec, qty_step, max_lev
+    return 2, 0.0001, 50
+
+
+def extract_closed_candles(raw_klines: List[Dict[str, Any]]) -> List[Tuple[int, float]]:
+    bars = []
+    for k in raw_klines:
+        if isinstance(k, dict):
+            t = int(k.get("time", 0))
+            c = float(k.get("close", 0.0))
+        else:
+            t = int(k[0])
+            c = float(k[4])
+        bars.append((t, c))
+    bars.sort(key=lambda x: x[0])
+    return bars[:-1] if len(bars) > 1 else []
+
+
+def load_state(path: str) -> Dict[str, Any]:
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    else:
+        data = {}
+    data.setdefault("last_closed_bar_ms", 0)
+    data.setdefault("position", None)
+    return data
+
+
+def save_state_atomic(path: str, state: Dict[str, Any]) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=".state_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2)
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def run_bot(cfg: BotConfig) -> None:
+    cfg.validate_for_trading()
+    client = BingXClient(
+        api_key=cfg.api_key,
+        secret_key=cfg.secret_key,
+        base_url=cfg.base_url,
+        recv_window_ms=cfg.recv_window_ms,
+    )
+
+    contracts = client.get_contracts(cfg.symbol)
+    if not any(c.get("symbol") == cfg.symbol for c in contracts):
+        raise RuntimeError(f"{cfg.symbol} is not available on BingX VST demo.")
+    price_prec, qty_step, contract_max_lev = parse_contract_specs(contracts, cfg.symbol)
+    effective_lev = min(cfg.leverage, cfg.max_leverage_cap, contract_max_lev)
+    balance = client.get_balance(cfg.settlement_currency)
+    equity = float(balance.get("equity") or balance.get("balance") or 0.0)
+    available_margin = float(balance.get("availableMargin") or 0.0)
+    if equity <= 0 or available_margin <= 0:
+        raise RuntimeError(
+            "VST demo account has no usable balance. Fund the demo account, then restart."
+        )
+
+    log.info(
+        "Starting BingX Bot | mode=%s | lev=%dx | margin=%.0f%% | TP=%.2f%% | SL=%.2f%% | hold=%dm",
+        "VST_DEMO" if cfg.demo else "LIVE",
+        effective_lev,
+        cfg.margin_fraction * 100,
+        cfg.tp_pct * 100,
+        cfg.sl_pct * 100,
+        cfg.max_hold_bars,
+    )
+
+    if not cfg.dry_run:
+        try:
+            client.set_leverage(cfg.symbol, effective_lev, side="BOTH")
+        except BingXError as exc:
+            raise RuntimeError(f"Could not set {effective_lev}x leverage; refusing to start.") from exc
+
+    state = load_state(cfg.state_file)
+    if state.get("position") is None:
+        positions = client.get_positions(cfg.symbol)
+        if any(abs(float(p.get("positionAmt", 0) or 0)) > 0 for p in positions):
+            raise RuntimeError(
+                f"An existing {cfg.symbol} position is open but absent from local state. "
+                "Reconcile or close it before starting this bot."
+            )
+
+    while True:
+        try:
+            raw_klines = client.get_klines(
+                symbol=cfg.symbol,
+                interval=cfg.interval,
+                limit=cfg.lookback_bars + cfg.vol_window_bars + 10,
+            )
+            closed_bars = extract_closed_candles(raw_klines)
+            if not closed_bars:
+                time.sleep(cfg.poll_seconds)
+                continue
+
+            latest_bar_ms = closed_bars[-1][0]
+            if latest_bar_ms <= state["last_closed_bar_ms"]:
+                time.sleep(cfg.poll_seconds)
+                continue
+
+            state["last_closed_bar_ms"] = latest_bar_ms
+            closes = np.array([c for _, c in closed_bars], dtype=float)
+            pos = state.get("position")
+
+            if pos is not None and not cfg.dry_run:
+                try:
+                    exch_positions = client.get_positions(cfg.symbol)
+                    has_open = any(abs(float(p.get("positionAmt", 0) or 0)) > 0 for p in exch_positions)
+                    if not has_open:
+                        log.info("Position closed on exchange; clearing state and cancelling leftover orders.")
+                        client.cancel_all_orders(cfg.symbol)
+                        state["position"] = None
+                        pos = None
+                except BingXError as exc:
+                    log.warning("Position check failed: %s", exc)
+
+            if pos is not None:
+                pos["bars_held"] = int(pos.get("bars_held", 0)) + 1
+                if pos["bars_held"] >= cfg.max_hold_bars:
+                    close_side = "SELL" if pos["side"] == "BUY" else "BUY"
+                    log.info("TIME STOP %s | qty=%g", pos["side"], pos["qty"])
+                    if not cfg.dry_run:
+                        client.place_order(
+                            symbol=cfg.symbol,
+                            side=close_side,
+                            order_type="MARKET",
+                            quantity=pos["qty"],
+                            position_side="BOTH",
+                            reduce_only=True,
+                        )
+                        client.cancel_all_orders(cfg.symbol)
+                    state["position"] = None
+                    pos = None
+                save_state_atomic(cfg.state_file, state)
+                time.sleep(cfg.poll_seconds)
+                continue
+
+            sig = compute_zscore_signal(
+                closed_closes=closes,
+                lookback=cfg.lookback_bars,
+                vol_window=cfg.vol_window_bars,
+                z_threshold=cfg.z_threshold,
+            )
+            log.info(
+                "Bar %d | close=%.2f | z60=%+.3f | sig=%s",
+                latest_bar_ms, closes[-1], sig.z_score, sig.side or "FLAT",
+            )
+            if sig.side is None:
+                save_state_atomic(cfg.state_file, state)
+                time.sleep(cfg.poll_seconds)
+                continue
+
+            bal = client.get_balance(cfg.settlement_currency)
+            equity = float(bal.get("equity") or bal.get("balance") or 0.0)
+            avail = float(bal.get("availableMargin") or 0.0)
+            entry_px = closes[-1]
+
+            raw_qty = calculate_margin_order_size(
+                equity=equity,
+                available_margin=avail,
+                entry_price=entry_px,
+                margin_fraction=cfg.margin_fraction,
+                leverage=effective_lev,
+                max_notional_usd=cfg.max_notional_usd,
+            )
+            qty = floor_to_step(raw_qty, qty_step)
+            if qty <= 0:
+                save_state_atomic(cfg.state_file, state)
+                time.sleep(cfg.poll_seconds)
+                continue
+
+            if sig.side == "BUY":
+                tp_px = round_price(entry_px * (1.0 + cfg.tp_pct), price_prec)
+                sl_px = round_price(entry_px * (1.0 - cfg.sl_pct), price_prec)
+                close_side = "SELL"
+            else:
+                tp_px = round_price(entry_px * (1.0 - cfg.tp_pct), price_prec)
+                sl_px = round_price(entry_px * (1.0 + cfg.sl_pct), price_prec)
+                close_side = "BUY"
+
+            if not cfg.dry_run:
+                client.place_order(
+                    symbol=cfg.symbol,
+                    side=sig.side,
+                    order_type="MARKET",
+                    quantity=qty,
+                    position_side="BOTH",
+                )
+                client.place_order(
+                    symbol=cfg.symbol,
+                    side=close_side,
+                    order_type="TAKE_PROFIT_MARKET",
+                    quantity=qty,
+                    position_side="BOTH",
+                    stop_price=tp_px,
+                    reduce_only=True,
+                )
+                client.place_order(
+                    symbol=cfg.symbol,
+                    side=close_side,
+                    order_type="STOP_MARKET",
+                    quantity=qty,
+                    position_side="BOTH",
+                    stop_price=sl_px,
+                    reduce_only=True,
+                )
+
+            state["position"] = {
+                "side": sig.side,
+                "qty": qty,
+                "entry_px": entry_px,
+                "tp_px": tp_px,
+                "sl_px": sl_px,
+                "bars_held": 0,
+                "opened_bar_ms": latest_bar_ms,
+            }
+            save_state_atomic(cfg.state_file, state)
+
+        except Exception as exc:
+            log.exception("Loop error: %s", exc)
+
+        time.sleep(cfg.poll_seconds)
+
+
+if __name__ == "__main__":
+    run_bot(BotConfig())
