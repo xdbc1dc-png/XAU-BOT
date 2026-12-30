@@ -23,7 +23,7 @@ class BotConfig:
     secret_key: str = os.getenv("BINGX_SECRET_KEY", "")
     demo: bool = _env_bool("BINGX_DEMO", True)
     symbol: str = "XAUT-USDT"
-    interval: str = "1m"
+    interval: str = "5m"
     settlement_currency: str = "VST"
     lookback_bars: int = 60
     vol_window_bars: int = 240
@@ -31,12 +31,20 @@ class BotConfig:
     margin_fraction: float = 0.35
     leverage: int = 35
     max_leverage_cap: int = 100
-    tp_pct: float = 0.0040
+    tp_pct: float = 0.0120
     sl_pct: float = 0.0030
     max_hold_bars: int = 18
     max_notional_usd: float = 5000.0
     recv_window_ms: int = 5000
     poll_seconds: float = 5.0
+    bar_seconds: int = 300
+    z_confirm_min: float = 0.8
+    atr_max_pct: float = 0.0045
+    trend_ema_period: int = 50
+    allow_counter_trend: bool = False
+    fee_rt_est: float = 0.0020
+    min_tp_fee_mult: float = 2.0
+    breakeven_trigger_pct: float = 0.0045
     dry_run: bool = False
     state_file: str = "bot_state.json"
 
