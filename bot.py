@@ -69,6 +69,52 @@ def save_state_atomic(path: str, state: Dict[str, Any]) -> None:
                 pass
 
 
+
+def sync_consecutive_losses(client, cfg, state, log) -> None:
+    import hmac, hashlib, urllib.parse, urllib.request
+    now_ms = int(time.time() * 1000)
+    start_ms = now_ms - 24 * 60 * 60 * 1000
+    base = getattr(client, "base_url", None) or getattr(cfg, "base_url", "https://open-api-vst.bingx.com")
+    key = getattr(client, "api_key", None) or getattr(cfg, "api_key", "")
+    secret = getattr(client, "secret_key", None) or getattr(cfg, "secret_key", "")
+    if not (key and secret):
+        return
+    params = {
+        "symbol": cfg.symbol,
+        "startTime": start_ms,
+        "endTime": now_ms,
+        "limit": 10,
+        "timestamp": now_ms,
+        "recvWindow": getattr(cfg, "recv_window_ms", 5000),
+    }
+    qs = urllib.parse.urlencode(sorted(params.items()))
+    sig = hmac.new(secret.encode(), qs.encode(), hashlib.sha256).hexdigest()
+    url = f"{base}/openApi/swap/v2/trade/positionHistory?{qs}&signature={sig}"
+    req = urllib.request.Request(url, headers={"X-BX-APIKEY": key})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            payload = json.loads(r.read().decode())
+    except Exception as exc:
+        log.warning("Could not sync positionHistory for loss breaker: %s", exc)
+        return
+    rows = payload.get("data") or []
+    if not rows:
+        return
+    latest = rows[0]
+    pos_id = str(latest.get("positionId") or "")
+    if not pos_id or pos_id == state.get("last_counted_pos_id"):
+        return
+    net_pnl = float(latest.get("netProfit") or 0.0)
+    prev = int(state.get("consecutive_losses", 0))
+    state["consecutive_losses"] = (prev + 1) if net_pnl < 0 else 0
+    state["last_counted_pos_id"] = pos_id
+    log.info(
+        "Synced posId=%s netProfit=%.4f -> consecutive_losses=%d",
+        pos_id,
+        net_pnl,
+        state["consecutive_losses"],
+    )
+
 def run_bot(cfg: BotConfig) -> None:
     cfg.validate_for_trading()
     client = BingXClient(
@@ -151,6 +197,7 @@ def run_bot(cfg: BotConfig) -> None:
                     if not has_open:
                         log.info("Position closed on exchange; clearing state and cancelling leftover orders.")
                         client.cancel_all_orders(cfg.symbol)
+                        sync_consecutive_losses(client, cfg, state, log)
                         state["position"] = None
                         pos = None
                 except BingXError as exc:
