@@ -70,6 +70,7 @@ def save_state_atomic(path: str, state: Dict[str, Any]) -> None:
 
 
 def run_bot(cfg: BotConfig) -> None:
+    cfg.validate_for_trading()
     client = BingXClient(
         api_key=cfg.api_key,
         secret_key=cfg.secret_key,
@@ -78,8 +79,17 @@ def run_bot(cfg: BotConfig) -> None:
     )
 
     contracts = client.get_contracts(cfg.symbol)
+    if not any(c.get("symbol") == cfg.symbol for c in contracts):
+        raise RuntimeError(f"{cfg.symbol} is not available on BingX VST demo.")
     price_prec, qty_step, contract_max_lev = parse_contract_specs(contracts, cfg.symbol)
     effective_lev = min(cfg.leverage, cfg.max_leverage_cap, contract_max_lev)
+    balance = client.get_balance(cfg.settlement_currency)
+    equity = float(balance.get("equity") or balance.get("balance") or 0.0)
+    available_margin = float(balance.get("availableMargin") or 0.0)
+    if equity <= 0 or available_margin <= 0:
+        raise RuntimeError(
+            "VST demo account has no usable balance. Fund the demo account, then restart."
+        )
 
     log.info(
         "Starting BingX Bot | mode=%s | lev=%dx | margin=%.0f%% | TP=%.2f%% | SL=%.2f%% | hold=%dm",
@@ -91,13 +101,20 @@ def run_bot(cfg: BotConfig) -> None:
         cfg.max_hold_bars,
     )
 
-    if not cfg.dry_run and cfg.api_key and cfg.secret_key:
+    if not cfg.dry_run:
         try:
             client.set_leverage(cfg.symbol, effective_lev, side="BOTH")
         except BingXError as exc:
-            log.warning("set_leverage failed: %s", exc)
+            raise RuntimeError(f"Could not set {effective_lev}x leverage; refusing to start.") from exc
 
     state = load_state(cfg.state_file)
+    if state.get("position") is None:
+        positions = client.get_positions(cfg.symbol)
+        if any(abs(float(p.get("positionAmt", 0) or 0)) > 0 for p in positions):
+            raise RuntimeError(
+                f"An existing {cfg.symbol} position is open but absent from local state. "
+                "Reconcile or close it before starting this bot."
+            )
 
     while True:
         try:
@@ -120,7 +137,7 @@ def run_bot(cfg: BotConfig) -> None:
             closes = np.array([c for _, c in closed_bars], dtype=float)
             pos = state.get("position")
 
-            if pos is not None and not cfg.dry_run and cfg.api_key and cfg.secret_key:
+            if pos is not None and not cfg.dry_run:
                 try:
                     exch_positions = client.get_positions(cfg.symbol)
                     has_open = any(abs(float(p.get("positionAmt", 0) or 0)) > 0 for p in exch_positions)
@@ -170,7 +187,7 @@ def run_bot(cfg: BotConfig) -> None:
 
             bal = client.get_balance(cfg.settlement_currency)
             equity = float(bal.get("equity") or bal.get("balance") or 0.0)
-            avail = float(bal["availableMargin"])
+            avail = float(bal.get("availableMargin") or 0.0)
             entry_px = closes[-1]
 
             raw_qty = calculate_margin_order_size(
