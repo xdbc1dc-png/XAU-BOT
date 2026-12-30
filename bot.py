@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import tempfile
+import math
 import time
 from typing import Any, Dict, List, Tuple
 import numpy as np
@@ -224,11 +225,6 @@ def run_bot(cfg: BotConfig) -> None:
                         client.cancel_all_orders(cfg.symbol)
                     state["position"] = None
                     pos = None
-                if _max_runtime_sec > 0 and (_time.monotonic() - _run_started_mono) >= _max_runtime_sec:
-                    save_state_atomic(cfg.state_file, state)
-                    time.sleep(cfg.poll_seconds)
-                    continue
-                log.info("24h runtime lock reached (%.1f hours); stopping cleanly.", getattr(cfg, "max_runtime_hours", 24.0))
                 break
             save_state_atomic(cfg.state_file, state)
                 time.sleep(cfg.poll_seconds)
@@ -249,7 +245,7 @@ def run_bot(cfg: BotConfig) -> None:
                     win = arr[-lb:]
                     mean = sum(win) / len(win)
                     var = sum((x - mean) ** 2 for x in win) / len(win)
-                    std = math.sqrt(var)
+                    std = (var ** 0.5)
                     return (arr[-1] - mean) / std if std > 0 else 0.0
                 z_prev = _z_at(closes[:-1])
             atr_pct = (abs(closes[-1] - closes[-2]) / closes[-2]) if len(closes) >= 2 and closes[-2] else 0.0
