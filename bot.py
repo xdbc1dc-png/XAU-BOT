@@ -197,6 +197,29 @@ def run_bot(cfg: BotConfig) -> None:
             avail = float(bal.get("availableMargin") or 0.0)
             entry_px = closes[-1]
 
+            expected_rt_fee = getattr(cfg, "expected_round_trip_fee_pct", 0.0020)
+            min_tp_pct = expected_rt_fee * 1.5
+            if cfg.tp_pct <= min_tp_pct:
+                log.warning(
+                    "Skipping entry: tp_pct=%.4f%% <= fee floor %.4f%%",
+                    cfg.tp_pct * 100,
+                    min_tp_pct * 100,
+                )
+                save_state_atomic(cfg.state_file, state)
+                time.sleep(cfg.poll_seconds)
+                continue
+
+            max_consec_losses = getattr(cfg, "max_consecutive_losses", 3)
+            if int(state.get("consecutive_losses", 0)) >= max_consec_losses:
+                log.warning(
+                    "Circuit breaker active: consecutive_losses=%d >= %d",
+                    int(state.get("consecutive_losses", 0)),
+                    max_consec_losses,
+                )
+                save_state_atomic(cfg.state_file, state)
+                time.sleep(cfg.poll_seconds)
+                continue
+
             raw_qty = calculate_margin_order_size(
                 equity=equity,
                 available_margin=avail,
