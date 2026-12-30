@@ -337,3 +337,32 @@ def run_bot(cfg: BotConfig) -> None:
 
 if __name__ == "__main__":
     run_bot(BotConfig())
+
+# --- ONYX_GATE_HELPER ---
+def _fee_floor_ok(cfg) -> bool:
+    fee_rt = getattr(cfg, "fee_rt_est", 0.0020)
+    mult = getattr(cfg, "min_tp_fee_mult", 2.0)
+    return getattr(cfg, "tp_pct", 0.0) >= (fee_rt * mult)
+
+def evaluate_gated_signal(raw_sig: str, z_now: float, z_prev: float, atr_pct: float, ema_slope: float, cfg):
+    if raw_sig not in ("BUY", "SELL"):
+        return "FLAT", "no_raw_sig"
+    if not _fee_floor_ok(cfg):
+        return "FLAT", "tp_below_fee_floor"
+    z_min = getattr(cfg, "z_confirm_min", 0.8)
+    if abs(z_now) < z_min:
+        return "FLAT", "z_below_confirm"
+    # Require Z-score to be rolling over / decelerating on fade entries
+    if raw_sig == "SELL" and z_now >= z_prev:
+        return "FLAT", "sell_not_rolling_over"
+    if raw_sig == "BUY" and z_now <= z_prev:
+        return "FLAT", "buy_not_rolling_over"
+    atr_max = getattr(cfg, "atr_max_pct", 0.0)
+    if atr_max > 0 and atr_pct > atr_max:
+        return "FLAT", "atr_spike_block"
+    if not getattr(cfg, "allow_counter_trend", True):
+        if raw_sig == "SELL" and ema_slope > 0:
+            return "FLAT", "uptrend_blocks_short"
+        if raw_sig == "BUY" and ema_slope < 0:
+            return "FLAT", "downtrend_blocks_long"
+    return raw_sig, "gated_ok"
