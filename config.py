@@ -46,6 +46,7 @@ class BotConfig:
     min_tp_fee_mult: float = 2.0
     breakeven_trigger_pct: float = 0.0045
     dry_run: bool = False
+    max_runtime_hours: float = 24.0
     state_file: str = "bot_state.json"
 
     def validate_for_trading(self) -> None:

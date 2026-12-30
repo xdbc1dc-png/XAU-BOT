@@ -137,6 +137,10 @@ def run_bot(cfg: BotConfig) -> None:
             "VST demo account has no usable balance. Fund the demo account, then restart."
         )
 
+    # --- ONYX_24H_CAP ---
+    import time as _time
+    _run_started_mono = _time.monotonic()
+    _max_runtime_sec = float(getattr(cfg, "max_runtime_hours", 24.0) or 0.0) * 3600.0
     log.info(
         "Starting BingX Bot | mode=%s | lev=%dx | margin=%.0f%% | TP=%.2f%% | SL=%.2f%% | hold=%dm",
         "VST_DEMO" if cfg.demo else "LIVE",
@@ -220,7 +224,13 @@ def run_bot(cfg: BotConfig) -> None:
                         client.cancel_all_orders(cfg.symbol)
                     state["position"] = None
                     pos = None
-                save_state_atomic(cfg.state_file, state)
+                if _max_runtime_sec > 0 and (_time.monotonic() - _run_started_mono) >= _max_runtime_sec:
+                    save_state_atomic(cfg.state_file, state)
+                    time.sleep(cfg.poll_seconds)
+                    continue
+                log.info("24h runtime lock reached (%.1f hours); stopping cleanly.", getattr(cfg, "max_runtime_hours", 24.0))
+                break
+            save_state_atomic(cfg.state_file, state)
                 time.sleep(cfg.poll_seconds)
                 continue
 
