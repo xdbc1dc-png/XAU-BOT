@@ -103,7 +103,14 @@ def run_bot(cfg: BotConfig) -> None:
 
     if not cfg.dry_run:
         try:
-            client.set_leverage(cfg.symbol, effective_lev, side="BOTH")
+            for _side in ("LONG", "SHORT"):
+                try:
+                    client.set_leverage(cfg.symbol, effective_lev, side=_side)
+                except Exception:
+                    if _side == "LONG":
+                        client.set_leverage(cfg.symbol, effective_lev, side="BOTH")
+                        break
+                    raise
         except BingXError as exc:
             raise RuntimeError(f"Could not set {effective_lev}x leverage; refusing to start.") from exc
 
@@ -153,15 +160,15 @@ def run_bot(cfg: BotConfig) -> None:
                 pos["bars_held"] = int(pos.get("bars_held", 0)) + 1
                 if pos["bars_held"] >= cfg.max_hold_bars:
                     close_side = "SELL" if pos["side"] == "BUY" else "BUY"
-                    log.info("TIME STOP %s | qty=%g", pos["side"], pos["qty"])
+                    pos_side = pos.get("position_side") or ("LONG" if pos["side"] == "BUY" else "SHORT")
+                    log.info("TIME STOP %s (%s) | qty=%g", pos["side"], pos_side, pos["qty"])
                     if not cfg.dry_run:
                         client.place_order(
                             symbol=cfg.symbol,
                             side=close_side,
                             order_type="MARKET",
                             quantity=pos["qty"],
-                            position_side="BOTH",
-                            reduce_only=True,
+                            position_side=pos_side,
                         )
                         client.cancel_all_orders(cfg.symbol)
                     state["position"] = None
@@ -208,10 +215,12 @@ def run_bot(cfg: BotConfig) -> None:
                 tp_px = round_price(entry_px * (1.0 + cfg.tp_pct), price_prec)
                 sl_px = round_price(entry_px * (1.0 - cfg.sl_pct), price_prec)
                 close_side = "SELL"
+                pos_side = "LONG"
             else:
                 tp_px = round_price(entry_px * (1.0 - cfg.tp_pct), price_prec)
                 sl_px = round_price(entry_px * (1.0 + cfg.sl_pct), price_prec)
                 close_side = "BUY"
+                pos_side = "SHORT"
 
             if not cfg.dry_run:
                 client.place_order(
@@ -219,29 +228,28 @@ def run_bot(cfg: BotConfig) -> None:
                     side=sig.side,
                     order_type="MARKET",
                     quantity=qty,
-                    position_side="BOTH",
+                    position_side=pos_side,
                 )
                 client.place_order(
                     symbol=cfg.symbol,
                     side=close_side,
                     order_type="TAKE_PROFIT_MARKET",
                     quantity=qty,
-                    position_side="BOTH",
+                    position_side=pos_side,
                     stop_price=tp_px,
-                    reduce_only=True,
                 )
                 client.place_order(
                     symbol=cfg.symbol,
                     side=close_side,
                     order_type="STOP_MARKET",
                     quantity=qty,
-                    position_side="BOTH",
+                    position_side=pos_side,
                     stop_price=sl_px,
-                    reduce_only=True,
                 )
 
             state["position"] = {
                 "side": sig.side,
+                "position_side": pos_side,
                 "qty": qty,
                 "entry_px": entry_px,
                 "tp_px": tp_px,
