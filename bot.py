@@ -230,6 +230,40 @@ def run_bot(cfg: BotConfig) -> None:
                 vol_window=cfg.vol_window_bars,
                 z_threshold=cfg.z_threshold,
             )
+            closes = [c for _, c in closed_bars]
+            lb = getattr(cfg, "lookback_bars", 60)
+            z_now = float(getattr(sig, "z_score", 0.0) or 0.0)
+            z_prev = 0.0
+            if len(closes) >= lb + 2:
+                def _z_at(arr):
+                    win = arr[-lb:]
+                    mean = sum(win) / len(win)
+                    var = sum((x - mean) ** 2 for x in win) / len(win)
+                    std = math.sqrt(var)
+                    return (arr[-1] - mean) / std if std > 0 else 0.0
+                z_prev = _z_at(closes[:-1])
+            atr_pct = (abs(closes[-1] - closes[-2]) / closes[-2]) if len(closes) >= 2 and closes[-2] else 0.0
+            ema_n = getattr(cfg, "trend_ema_period", 50)
+            if len(closes) >= ema_n + 2:
+                k = 2.0 / (ema_n + 1.0)
+                ema = closes[0]
+                prev_ema = ema
+                for c in closes[1:]:
+                    prev_ema = ema
+                    ema = c * k + ema * (1.0 - k)
+                ema_slope = (ema - prev_ema) / ema if ema else 0.0
+            else:
+                ema_slope = 0.0
+            raw_side = (sig.side or "").upper()
+            gated_sig_side, gate_reason = evaluate_gated_signal(
+                raw_side, z_now, z_prev, atr_pct, ema_slope, cfg
+            )
+            if raw_side in ("BUY", "SELL") and gated_sig_side == "FLAT":
+                log.info(
+                    "Gated %s -> FLAT (%s) | z_now=%+.3f z_prev=%+.3f atr=%.4f%%",
+                    raw_side, gate_reason, z_now, z_prev, atr_pct * 100,
+                )
+                sig.side = None
             log.info(
                 "Bar %d | close=%.2f | z60=%+.3f | sig=%s",
                 latest_bar_ms, closes[-1], sig.z_score, sig.side or "FLAT",
