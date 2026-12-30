@@ -4,3 +4,9 @@ bot_vst.log
 __pycache__/
 *.pyc
 .venv/
+.env
+bot_state.json
+bot_state.json.bak*
+bot_vst.log
+__pycache__/
+*.pyc
