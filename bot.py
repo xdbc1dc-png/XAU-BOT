@@ -227,8 +227,8 @@ def run_bot(cfg: BotConfig) -> None:
                     pos = None
                 break
             save_state_atomic(cfg.state_file, state)
-                time.sleep(cfg.poll_seconds)
-                continue
+            time.sleep(cfg.poll_seconds)
+            continue
 
             sig = compute_zscore_signal(
                 closed_closes=closes,
